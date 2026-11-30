@@ -4,7 +4,7 @@ from fastapi import FastAPI, HTTPException, Header, Depends, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import firebase_admin
-from firebase_admin import credentials, firestore, auth as fb_auth
+from firebase_admin import credentials, firestore, auth as fb_auth, messaging
 from google import genai
 from google.genai import types
 from concurrent.futures import ThreadPoolExecutor
@@ -584,20 +584,118 @@ def _borrar_usuario(uid):
 
 @app.post("/admin/aprobar")
 def admin_aprobar(body: dict, adm=Depends(solo_admin)):
+    """Aprueba el pago reportado: suma los meses a partir de hoy (o del vencimiento actual si todavía está vigente)."""
     uid = str(body.get("uid") or "").strip()
     if not uid:
         raise HTTPException(400, "Falta el uid.")
     try:
         ref = get_db().collection("usuarios").document(uid)
-        if not ref.get().exists:
+        snap = ref.get()
+        if not snap.exists:
             raise HTTPException(404, "El usuario no existe.")
-        ref.update({"status": "activo", "fecha_vencimiento": int(time.time() * 1000) + TREINTA_DIAS_MS})
-        return {"status": "success"}
+        d = snap.to_dict() or {}
+        pp = d.get("pago_pendiente") or {}
+        try:
+            meses = int(body.get("meses") or pp.get("meses") or 1)
+        except Exception:
+            meses = 1
+        meses = max(1, min(24, meses))
+        ahora = int(time.time() * 1000)
+        actual = int(d.get("fecha_vencimiento") or 0)
+        base = actual if (d.get("status") == "activo" and actual > ahora) else ahora
+        nuevo = base + meses * TREINTA_DIAS_MS
+        if pp and meses == int(pp.get("meses") or 0):
+            monto = float(pp.get("monto") or _precios().get(meses, 0))
+        else:   # el admin cambió los meses: el monto sigue la lista de precios
+            monto = float(_precios().get(meses, 0))
+        ref.update({"status": "activo", "fecha_vencimiento": nuevo,
+                    "pago_pendiente": firestore.DELETE_FIELD, "pago_rechazado": firestore.DELETE_FIELD,
+                    "ultimo_pago": {"meses": meses, "monto": monto, "fecha": ahora, "metodo": pp.get("metodo") or "manual",
+                                    "referencia": pp.get("referencia") or d.get("referencia_pago") or ""}})
+        if pp.get("pago_id"):
+            try:
+                get_db().collection("pagos").document(pp["pago_id"]).update(
+                    {"estado": "aprobado", "revisado_ms": ahora, "revisado_por": adm["uid"], "meses_aprobados": meses, "monto": monto})
+            except Exception as e:
+                print(f"admin/aprobar (registro de pago): {e}")
+        try:
+            enviar_push(uid, "Pago aprobado", f"Tu acceso a CORE se extendió {meses} {'mes' if meses == 1 else 'meses'}. ¡A entrenar!", "core-pago")
+        except Exception as e:
+            print(f"admin/aprobar (aviso): {e}")
+        return {"status": "success", "fecha_vencimiento": nuevo}
     except HTTPException:
         raise
     except Exception as e:
         print(f"admin/aprobar: {e}")
         raise fallo("No se pudo aprobar al usuario.", e)
+
+@app.post("/admin/rechazar")
+def admin_rechazar(body: dict, adm=Depends(solo_admin)):
+    """Rechaza el pago reportado con un motivo que verá el usuario."""
+    uid = str(body.get("uid") or "").strip()
+    motivo = str(body.get("motivo") or "").strip()[:140] or "No pudimos verificar el pago."
+    if not uid:
+        raise HTTPException(400, "Falta el uid.")
+    try:
+        ref = get_db().collection("usuarios").document(uid)
+        snap = ref.get()
+        if not snap.exists:
+            raise HTTPException(404, "El usuario no existe.")
+        d = snap.to_dict() or {}
+        pp = d.get("pago_pendiente") or {}
+        ahora = int(time.time() * 1000)
+        upd = {"pago_pendiente": firestore.DELETE_FIELD,
+               "pago_rechazado": {"motivo": motivo, "referencia": pp.get("referencia") or d.get("referencia_pago") or "", "fecha": ahora}}
+        if d.get("status") == "pendiente":   # estaba esperando acceso: vuelve a la pantalla de renovación
+            upd["status"] = "activo"
+            upd["fecha_vencimiento"] = min(int(d.get("fecha_vencimiento") or 0), ahora - 1000)
+        ref.update(upd)
+        if pp.get("pago_id"):
+            try:
+                get_db().collection("pagos").document(pp["pago_id"]).update({"estado": "rechazado", "revisado_ms": ahora, "revisado_por": adm["uid"], "motivo": motivo})
+            except Exception as e:
+                print(f"admin/rechazar (registro de pago): {e}")
+        try:
+            enviar_push(uid, "No pudimos verificar tu pago", motivo, "core-pago")
+        except Exception as e:
+            print(f"admin/rechazar (aviso): {e}")
+        return {"status": "success"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"admin/rechazar: {e}")
+        raise fallo("No se pudo rechazar el pago.", e)
+
+@app.get("/admin/resumen")
+def admin_resumen(adm=Depends(solo_admin)):
+    """Números del negocio para el panel de administración."""
+    try:
+        ahora = int(time.time() * 1000)
+        u = {"total": 0, "activos": 0, "prueba": 0, "pagando": 0, "vencidos": 0, "pendientes": 0}
+        for doc in get_db().collection("usuarios").where("role", "==", "user").stream():
+            x = doc.to_dict() or {}
+            u["total"] += 1
+            vigente = x.get("status") == "activo" and int(x.get("fecha_vencimiento") or 0) > ahora
+            if x.get("pago_pendiente") or x.get("status") == "pendiente":
+                u["pendientes"] += 1
+            if vigente:
+                u["activos"] += 1
+                u["pagando" if x.get("ultimo_pago") else "prueba"] += 1
+            elif x.get("status") == "activo":
+                u["vencidos"] += 1
+        total = r30 = 0.0
+        n30 = 0
+        for doc in get_db().collection("pagos").where("estado", "==", "aprobado").stream():
+            p = doc.to_dict() or {}
+            monto = float(p.get("monto") or 0)
+            total += monto
+            if ahora - int(p.get("revisado_ms") or 0) <= 30 * DIA_MS:
+                r30 += monto
+                n30 += 1
+        return {"usuarios": u, "ingresos_total": round(total, 2), "ingresos_30d": round(r30, 2), "pagos_30d": n30}
+    except Exception as e:
+        print(f"admin/resumen: {e}")
+        raise fallo("No se pudo calcular el resumen.", e)
 
 @app.post("/admin/eliminar")
 def admin_eliminar(body: dict, adm=Depends(solo_admin)):
@@ -648,6 +746,245 @@ def eliminar_mi_cuenta(tok=Depends(sesion)):
     except Exception as e:
         print(f"eliminar-mi-cuenta: {e}")
         raise fallo("No se pudo eliminar la cuenta.", e)
+
+# ---------- Pagos manuales (Binance Pay / Zinli) ----------
+DIA_MS = 24 * 60 * 60 * 1000
+BINANCE_PAY_ID = os.environ.get("BINANCE_PAY_ID", "831323487")
+ZINLI_DATOS = os.environ.get("ZINLI_DATOS", "").strip()   # vacío = Zinli desactivado
+
+def _precios():
+    """PRECIOS_USD="1:5,3:13,12:48" → {meses: precio}. Por defecto solo 1 mes por 5 USD."""
+    out = {}
+    for par in os.environ.get("PRECIOS_USD", "1:5").split(","):
+        try:
+            mes, precio = par.split(":")
+            mes, precio = int(mes), float(precio)
+            if 1 <= mes <= 24 and precio > 0:
+                out[mes] = precio
+        except Exception:
+            pass
+    return out or {1: 5.0}
+
+def _metodos():
+    return ["binance"] + (["zinli"] if ZINLI_DATOS else [])
+
+@app.get("/pago/info")
+def pago_info(tok=Depends(sesion)):
+    return {"metodos": _metodos(), "binance_id": BINANCE_PAY_ID, "zinli": ZINLI_DATOS,
+            "precios": [{"meses": k, "usd": v} for k, v in sorted(_precios().items())]}
+
+class PagoRequest(BaseModel):
+    metodo: str = "binance"
+    referencia: str = ""
+    meses: int = 1
+
+@app.post("/pago/reportar")
+def pago_reportar(req: PagoRequest, s=Depends(basico)):
+    """El usuario avisa que pagó. Cada referencia solo se puede usar una vez; el admin la verifica y aprueba."""
+    tok, ref, d = s
+    limite(tok["uid"], 6, 3600)
+    metodo = (req.metodo or "").strip().lower()
+    if metodo not in _metodos():
+        raise HTTPException(400, "Ese método de pago no está disponible.")
+    precios = _precios()
+    if req.meses not in precios:
+        raise HTTPException(400, "Ese plan no está disponible.")
+    r = re.sub(r"\s+", "", str(req.referencia or "")).upper()
+    if not re.fullmatch(r"[A-Z0-9_\-]{6,64}", r):
+        raise HTTPException(400, "La referencia no parece válida. Copia el ID de la orden tal como aparece en tu comprobante.")
+    if d.get("pago_pendiente"):
+        raise HTTPException(409, "Ya tienes un pago en revisión. Espera a que lo revisemos.")
+    ahora = int(time.time() * 1000)
+    pago_id = f"{metodo}_{r}"
+    monto = precios[req.meses]
+    pref = get_db().collection("pagos").document(pago_id)
+
+    @firestore.transactional
+    def _tx(tx):
+        if pref.get(transaction=tx).exists:
+            return False
+        tx.set(pref, {"uid": tok["uid"], "nombre": str(d.get("nombre") or "")[:80], "metodo": metodo, "referencia": r, "meses": req.meses,
+                      "monto": monto, "estado": "pendiente", "creado_ms": ahora})
+        return True
+
+    try:
+        if not _tx(get_db().transaction()):
+            raise HTTPException(409, "Esa referencia ya fue reportada. Si crees que es un error, escríbenos.")
+        vigente = d.get("status") == "activo" and int(d.get("fecha_vencimiento") or 0) > ahora
+        upd = {"pago_pendiente": {"metodo": metodo, "referencia": r, "meses": req.meses, "monto": monto, "fecha": ahora, "pago_id": pago_id},
+               "referencia_pago": r, "pago_rechazado": firestore.DELETE_FIELD}
+        if not vigente:
+            upd["status"] = "pendiente"   # si todavía tiene días de acceso, los conserva mientras se revisa
+        ref.update(upd)
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"pago/reportar: {e}")
+        raise fallo("No se pudo registrar el pago.", e)
+    try:
+        notificar_admins("Nuevo pago reportado", f"{d.get('nombre') or 'Un usuario'}: {monto:g} USD por {req.meses} {'mes' if req.meses == 1 else 'meses'} ({metodo}).")
+    except Exception as e:
+        print(f"pago/reportar (aviso al admin): {e}")
+    return {"status": "success", "acceso_continua": vigente}
+
+# ---------- Avisos push (FCM) y recordatorios ----------
+def _tokens_de(uid):
+    d = get_db().collection("usuarios").document(uid).get().to_dict() or {}
+    return list(d.get("push_tokens") or [])
+
+def _enviar_tokens(tokens, titulo, cuerpo, tag, url="./", ttl=300):
+    """Envía a cada token y devuelve los que ya no sirven (para limpiarlos)."""
+    malos = []
+    for t in tokens:
+        try:
+            messaging.send(messaging.Message(token=t, data={"titulo": titulo, "cuerpo": cuerpo, "tag": tag, "url": url},
+                                             webpush=messaging.WebpushConfig(headers={"Urgency": "high", "TTL": str(ttl)})))
+        except Exception as e:
+            if type(e).__name__ in ("UnregisteredError", "SenderIdMismatchError", "InvalidArgumentError", "NotFoundError"):
+                malos.append(t)
+            else:
+                print(f"push: {type(e).__name__}: {str(e)[:160]}")
+    return malos
+
+def enviar_push(uid, titulo, cuerpo, tag="core", url="./", ttl=300):
+    tokens = _tokens_de(uid)
+    if not tokens:
+        return 0
+    malos = _enviar_tokens(tokens, titulo, cuerpo, tag, url, ttl)
+    if malos:
+        try:
+            get_db().collection("usuarios").document(uid).update({"push_tokens": firestore.ArrayRemove(malos)})
+        except Exception as e:
+            print(f"push (limpieza): {e}")
+    return len(tokens) - len(malos)
+
+def notificar_admins(titulo, cuerpo):
+    d = get_db().collection("config").document("admin_push").get().to_dict() or {}
+    tokens = list(d.get("tokens") or [])
+    if not tokens:
+        return 0
+    malos = _enviar_tokens(tokens, titulo, cuerpo, "core-admin")
+    if malos:
+        try:
+            get_db().collection("config").document("admin_push").update({"tokens": firestore.ArrayRemove(malos)})
+        except Exception as e:
+            print(f"push admin (limpieza): {e}")
+    return len(tokens) - len(malos)
+
+class PushRegistro(BaseModel):
+    token: str
+    tz_offset_min: int = 0          # como Date.getTimezoneOffset() del navegador
+    recordar: bool = False
+    hora: int = 18
+    dias: list[int] = [1, 2, 3, 4, 5]   # 1 = lunes … 7 = domingo
+
+@app.post("/push/registrar")
+def push_registrar(req: PushRegistro, s=Depends(basico)):
+    tok, ref, d = s
+    t = (req.token or "").strip()
+    if not 20 <= len(t) <= 4096:
+        raise HTTPException(400, "Token de avisos no válido.")
+    limite(tok["uid"], 20, 3600)
+    previos = list(d.get("push_tokens") or [])
+    tokens = (previos if t in previos else previos + [t])[-5:]   # máximo 5 dispositivos por cuenta
+    ref.update({"push_tokens": tokens, "push_activo": True, "tz_offset_min": max(-840, min(840, int(req.tz_offset_min))),
+                "recordatorio": {"activo": bool(req.recordar), "hora": max(0, min(23, int(req.hora))),
+                                 "dias": sorted({x for x in req.dias if 1 <= x <= 7})}})
+    if tok.get("admin") is True:
+        get_db().collection("config").document("admin_push").set({"tokens": firestore.ArrayUnion([t])}, merge=True)
+    return {"status": "success"}
+
+@app.post("/push/quitar")
+def push_quitar(s=Depends(basico)):
+    tok, ref, d = s
+    ref.update({"push_tokens": [], "push_activo": False})
+    return {"status": "success"}
+
+_descansos = {}
+_desc_lk = threading.Lock()
+
+class DescansoPush(BaseModel):
+    segundos: int
+    nombre: str = ""
+
+@app.post("/push/descanso")
+def push_descanso(req: DescansoPush, s=Depends(basico)):
+    """Programa un aviso para cuando termine el descanso (llega aunque la app esté en segundo plano)."""
+    tok, ref, d = s
+    if not d.get("push_tokens"):
+        return {"status": "sin_push"}
+    limite(tok["uid"], 90, 3600)
+    seg = max(5, min(600, int(req.segundos)))
+    uid, nombre = tok["uid"], str(req.nombre or "")[:60]
+
+    def _enviar():
+        try:
+            enviar_push(uid, "Descanso terminado", (nombre + ": " if nombre else "") + "¡a la siguiente serie!", "core-rest", ttl=120)
+        except Exception as e:
+            print(f"push descanso: {e}")
+        finally:
+            with _desc_lk:
+                _descansos.pop(uid, None)
+
+    with _desc_lk:
+        previo = _descansos.pop(uid, None)
+        if previo:
+            previo.cancel()
+        t = threading.Timer(seg, _enviar)
+        t.daemon = True
+        _descansos[uid] = t
+        t.start()
+    return {"status": "programado", "segundos": seg}
+
+@app.post("/push/cancelar-descanso")
+def push_cancelar_descanso(tok=Depends(sesion)):
+    with _desc_lk:
+        t = _descansos.pop(tok["uid"], None)
+    if t:
+        t.cancel()
+    return {"status": "ok"}
+
+def debe_recordar(u, sesiones_ms, ahora_ms):
+    """¿Toca enviar hoy el recordatorio a este usuario? Devuelve (bool, fecha_local)."""
+    r = u.get("recordatorio") or {}
+    if not (u.get("push_activo") and r.get("activo") and u.get("push_tokens")):
+        return False, ""
+    off = int(u.get("tz_offset_min") or 0)
+    t = time.gmtime((ahora_ms - off * 60000) / 1000)         # hora local del usuario
+    fecha = f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d}"
+    if (t.tm_wday + 1) not in (r.get("dias") or []) or t.tm_hour != int(r.get("hora", 18)):
+        return False, fecha
+    if u.get("recordatorio_ultimo") == fecha:
+        return False, fecha
+    if not (u.get("status") == "activo" and int(u.get("fecha_vencimiento") or 0) > ahora_ms):
+        return False, fecha
+    for ts in sesiones_ms or []:
+        lt = time.gmtime((int(ts) - off * 60000) / 1000)
+        if (lt.tm_year, lt.tm_mon, lt.tm_mday) == (t.tm_year, t.tm_mon, t.tm_mday):
+            return False, fecha                                   # ya entrenó hoy
+    return True, fecha
+
+@app.get("/cron/recordatorios")
+def cron_recordatorios(k: str = ""):
+    """Llamar cada hora desde un cron externo (cron-job.org): /cron/recordatorios?k=TU_CRON_KEY"""
+    clave = os.environ.get("CRON_KEY")
+    if not clave or k != clave:
+        raise HTTPException(404, "No encontrado.")
+    ahora = int(time.time() * 1000)
+    revisados = enviados = 0
+    for doc in get_db().collection("usuarios").where("push_activo", "==", True).stream():
+        u = doc.to_dict() or {}
+        revisados += 1
+        try:
+            est = doc.reference.collection("estado").document("entreno").get().to_dict() or {}
+            ok, fecha = debe_recordar(u, (est.get("sesiones") or [])[-14:], ahora)
+            if ok:
+                enviar_push(doc.id, "Hoy toca entrenar", "Tu sesión de hoy te está esperando. ¡Ábrela y empieza!", "core-recordatorio")
+                doc.reference.update({"recordatorio_ultimo": fecha})
+                enviados += 1
+        except Exception as e:
+            print(f"cron recordatorios ({doc.id}): {e}")
+    return {"revisados": revisados, "enviados": enviados}
 
 @app.post("/analisis-registro")
 def analisis_registro(req: RegistroBioRequest, s=Depends(basico)):
